@@ -1,64 +1,50 @@
+using Meziantou.Framework.Imaging;
 using Microsoft.ML.OnnxRuntime;
-using Microsoft.ML.OnnxRuntime.Tensors;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
-using SixLabors.ImageSharp.Processing;
 
 namespace ONNX.FastNeuralStyleTransfer;
 
 public static class StyleTransfer
 {
-    const int Width = 224;
-    const int Height = 224;
-    const int Channels = 3;
+    const int Size = 224;
+    const int Plane = Size * Size;
 
     public static Image<Rgb24> Process(Image<Rgb24> original, string model)
     {
-        var image = original.Clone(ctx =>
-        {
-            ctx.Resize(new ResizeOptions
-            {
-                Size = new Size(Width, Height),
-                Mode = ResizeMode.Crop
-            });
-        });
+        // Crop-to-fill to a 224x224 square. Resize mutates in place, so work on a clone.
+        using var image = original.Clone();
+        image.Resize(new ResizeOptions(Size, Size) { Mode = ResizeMode.Cover });
 
-        var input = new DenseTensor<float>(new[] {1, Channels, Height, Width});
-        for (var y = 0; y < image.Height; y++)
+        var pixels = new Rgb24[Plane];
+        image.Frames[0].CopyPixelDataTo(pixels);
+
+        // The model wants planar NCHW floats: all red values, then all green, then all blue (0-255).
+        var input = new float[3 * Plane];
+        for (var i = 0; i < Plane; i++)
         {
-            var pixelSpan = image.GetPixelRowSpan(y);
-            for (var x = 0; x < image.Width; x++)
-            {
-                input[0, 0, y, x] = pixelSpan[x].R;
-                input[0, 1, y, x] = pixelSpan[x].G;
-                input[0, 2, y, x] = pixelSpan[x].B;
-            }
+            input[i] = pixels[i].R;
+            input[Plane + i] = pixels[i].G;
+            input[2 * Plane + i] = pixels[i].B;
         }
 
-        using var session = new InferenceSession($@"./model/{model}");
-        using IDisposableReadOnlyCollection<DisposableNamedOnnxValue> results
-            = session.Run(new[]
-            {
-                NamedOnnxValue.CreateFromTensor("input1", input)
-            });
+        using var sessionOptions = new SessionOptions { LogSeverityLevel = OrtLoggingLevel.ORT_LOGGING_LEVEL_ERROR };
+        using var session = new InferenceSession(Path.Combine(AppContext.BaseDirectory, "model", model), sessionOptions);
+        using var inputTensor = OrtValue.CreateTensorValueFromMemory(input, [1, 3, Size, Size]);
+        using var runOptions = new RunOptions();
+        using var results = session.Run(
+            runOptions,
+            new Dictionary<string, OrtValue> { ["input1"] = inputTensor },
+            session.OutputNames);
 
-        if (results.FirstOrDefault()?.Value is not Tensor<float> output)
-            throw new ApplicationException("Unable to process image");
-
-        var result = new Image<Rgb24>(Width, Height);
-        for (var y = 0; y < Height; y++)
+        var output = results[0].GetTensorDataAsSpan<float>();
+        for (var i = 0; i < Plane; i++)
         {
-            for (var x = 0; x < Width; x++)
-            {
-                result[x, y] = new Rgb24(
-                    FloatPixelValueToByte(output[0, 0, y, x]),
-                    FloatPixelValueToByte(output[0, 1, y, x]),
-                    FloatPixelValueToByte(output[0, 2, y, x])
-                );
-            }
+            pixels[i] = new Rgb24(
+                FloatPixelValueToByte(output[i]),
+                FloatPixelValueToByte(output[Plane + i]),
+                FloatPixelValueToByte(output[2 * Plane + i]));
         }
 
-        return result;
+        return Image.ImportPixelData<Rgb24>(pixels, Size, Size);
     }
 
     static byte FloatPixelValueToByte(float pixelValue) =>

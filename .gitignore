@@ -453,3 +453,7 @@ $RECYCLE.BIN/
 !.vscode/tasks.json
 !.vscode/launch.json
 !.vscode/extensions.json
+
+# Generated sample output (keep the checked-in expected_ image)
+src/output/*
+!src/output/expected_*
